@@ -1,0 +1,474 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - /trips/{tripId} -> Trip (NO email PII):
+//     title (string 1..100), destination (string 1..120),
+//     startDate (YYYY-MM-DD valid month/day), endDate (YYYY-MM-DD >= startDate),
+//     currency (USD|EUR|GBP|JPY|CAD|AUD|CHF), description (string 0..1000),
+//     theme (coastal|alpine|terracotta|botanical|twilight|sandstone),
+//     ownerId (immutable string 1..128), ownerName (string 1..100),
+//     memberIds (unique list<string> 1..50, contains ownerId),
+//     createdAt (immutable timestamp), updatedAt (timestamp == request.time)
+// - /tripInvites/{inviteId} -> TripInvite (ID == tripId + '_' + email):
+//     tripId (string 1..128), email (lowercased valid email <= 254),
+//     tripTitle (string 1..100), tripDestination (string 1..120),
+//     tripStartDate (YYYY-MM-DD), tripEndDate (YYYY-MM-DD),
+//     ownerId (string 1..128), ownerName (string 1..100),
+//     createdAt (timestamp == request.time)
+// - /trips/{tripId}/members/{memberUid} -> TripMember (PII-free):
+//     uid (== memberUid, immutable), tripId (== tripId, immutable),
+//     displayName (string 1..100), photoURL (https or "", <= 1024),
+//     role (owner|member, immutable), joinedAt (immutable timestamp)
+// - /trips/{tripId}/itinerary/{stopId} -> ItineraryStop:
+//     tripId (immutable), dayNumber (int 1..90), title (string 1..140),
+//     category (enum), startTime ("" or HH:MM), location (string 0..200),
+//     notes (string 0..1500), estimatedCost (number 0..1000000),
+//     createdBy (immutable), createdByName (immutable),
+//     createdAt (immutable), updatedAt (timestamp == request.time)
+// - /trips/{tripId}/packingItems/{itemId} -> PackingItem:
+//     tripId (immutable), name (string 1..120), category (enum),
+//     quantity (int 1..999), packed (bool), packedByUid (string 0..128),
+//     packedByName (string 0..100), assignedToUid ("" or trip member UID),
+//     assignedToName (string 0..100), createdBy (immutable),
+//     createdByName (immutable), createdAt (immutable), updatedAt (timestamp == request.time)
+// - /trips/{tripId}/expenses/{expenseId} -> Expense:
+//     tripId (immutable), title (string 1..140), category (enum),
+//     amountCents (int 1..100000000), paidByUid (trip member UID), paidByName (string 1..100),
+//     splitType (equal|exact|settlement),
+//     splitBetweenUids (unique list of trip member UIDs, 1..50),
+//     splits (map<string, int>, keys == splitBetweenUids; client validates exact integer sum == amountCents),
+//     expenseDate (YYYY-MM-DD), notes (string 0..500),
+//     createdBy (immutable), createdByName (immutable),
+//     createdAt (immutable), updatedAt (timestamp == request.time)
+//
+// Access Matrix:
+// - /trips/{tripId}:
+//     get, list: owner or joined member (uid in memberIds) only (zero email PII exposed)
+//     create: signed-in user setting ownerId == auth.uid and memberIds == [auth.uid]
+//     update: (a) owner updating metadata or removing non-owner member (cannot add unjoined UIDs)
+//             (b) verified invitee holding /tripInvites/{tripId}_{email} adding only own UID
+//             (c) non-owner member leaving (removing only own UID)
+//     delete: owner only
+// - /tripInvites/{inviteId}:
+//     get, list, delete: trip owner OR verified invitee whose lowercased email == resource.data.email
+//     create: trip owner only; doc ID strictly equals tripId + '_' + lowercased email
+//     update: denied (delete and recreate)
+// - /trips/{tripId}/members/{memberUid}:
+//     get, list: trip members only
+//     create: self only, caller must be in parent trip memberIds; role matches owner status
+//     update: self only; uid, tripId, role, joinedAt immutable
+//     delete: trip owner or self
+// - /trips/{tripId}/itinerary/{stopId}:
+//     get, list, update: trip members only (immutable attribution fields)
+//     create: trip member setting createdBy == auth.uid
+//     delete: stop creator or trip owner
+// - /trips/{tripId}/packingItems/{itemId}:
+//     get, list, update: trip members only (packedByUid and assignedToUid integrity enforced)
+//     create: trip member setting createdBy == auth.uid and packed == false
+//     delete: item creator or trip owner
+// - /trips/{tripId}/expenses/{expenseId}:
+//     get, list: trip members only
+//     create: trip member setting createdBy == auth.uid; paidByUid & splitBetweenUids in trip memberIds
+//     update, delete: expense creator or trip owner
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isAuthenticated()
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function callerEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidDateString(value) {
+      return value is string
+        && value.size() == 10
+        && value.matches("^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$");
+    }
+
+    function isValidTimeOrEmpty(value) {
+      return value is string
+        && (value == "" || (value.size() == 5 && value.matches("^([01]\\d|2[0-3]):[0-5]\\d$")));
+    }
+
+    function isValidLowercaseEmail(email) {
+      return email is string
+        && email.size() >= 5
+        && email.size() <= 254
+        && email == email.lower()
+        && email.matches("^[a-z0-9._%+-]+@[a-z0-9.-]+[.][a-z]{2,}$");
+    }
+
+    function isValidPhotoUrl(url) {
+      return url is string
+        && url.size() <= 1024
+        && (url == "" || url.matches("^https://.*"));
+    }
+
+    function tripPath(tripId) {
+      return /databases/$(database)/documents/trips/$(tripId);
+    }
+
+    function invitePath(tripId, email) {
+      return /databases/$(database)/documents/tripInvites/$(tripId + '_' + email);
+    }
+
+    function isTripMember(tripId) {
+      return isAuthenticated()
+        && exists(tripPath(tripId))
+        && (
+          request.auth.uid in get(tripPath(tripId)).data.memberIds
+          || get(tripPath(tripId)).data.ownerId == request.auth.uid
+        );
+    }
+
+    function isTripOwner(tripId) {
+      return isAuthenticated()
+        && exists(tripPath(tripId))
+        && get(tripPath(tripId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidTrip(data) {
+      return data.keys().hasAll([
+          'title', 'destination', 'startDate', 'endDate', 'currency',
+          'description', 'theme', 'ownerId', 'ownerName', 'memberIds',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'title', 'destination', 'startDate', 'endDate', 'currency',
+          'description', 'theme', 'ownerId', 'ownerName', 'memberIds',
+          'createdAt', 'updatedAt'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.destination is string && data.destination.size() >= 1 && data.destination.size() <= 120
+        && isValidDateString(data.startDate)
+        && isValidDateString(data.endDate)
+        && data.endDate >= data.startDate
+        && data.currency in ['USD', 'EUR', 'GBP', 'JPY', 'CAD', 'AUD', 'CHF']
+        && data.description is string && data.description.size() <= 1000
+        && data.theme in ['coastal', 'alpine', 'terracotta', 'botanical', 'twilight', 'sandstone']
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 100
+        && data.memberIds is list
+        && data.memberIds.size() >= 1
+        && data.memberIds.size() <= 50
+        && data.memberIds.toSet().size() == data.memberIds.size()
+        && data.ownerId in data.memberIds
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTripInvite(data) {
+      return data.keys().hasAll([
+          'tripId', 'email', 'tripTitle', 'tripDestination',
+          'tripStartDate', 'tripEndDate', 'ownerId', 'ownerName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'tripId', 'email', 'tripTitle', 'tripDestination',
+          'tripStartDate', 'tripEndDate', 'ownerId', 'ownerName', 'createdAt'
+        ])
+        && data.tripId is string && data.tripId.size() >= 1 && data.tripId.size() <= 128
+        && isValidLowercaseEmail(data.email)
+        && data.tripTitle is string && data.tripTitle.size() >= 1 && data.tripTitle.size() <= 100
+        && data.tripDestination is string && data.tripDestination.size() >= 1 && data.tripDestination.size() <= 120
+        && isValidDateString(data.tripStartDate)
+        && isValidDateString(data.tripEndDate)
+        && data.tripEndDate >= data.tripStartDate
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTripMember(data) {
+      return data.keys().hasAll(['uid', 'tripId', 'displayName', 'photoURL', 'role', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'tripId', 'displayName', 'photoURL', 'role', 'joinedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.tripId is string && data.tripId.size() >= 1 && data.tripId.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && isValidPhotoUrl(data.photoURL)
+        && data.role in ['owner', 'member']
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidItineraryStop(data) {
+      return data.keys().hasAll([
+          'tripId', 'dayNumber', 'title', 'category', 'startTime', 'location',
+          'notes', 'estimatedCost', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tripId', 'dayNumber', 'title', 'category', 'startTime', 'location',
+          'notes', 'estimatedCost', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.tripId is string && data.tripId.size() >= 1 && data.tripId.size() <= 128
+        && data.dayNumber is int && data.dayNumber >= 1 && data.dayNumber <= 90
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.category in ['sightseeing', 'food', 'lodging', 'transit', 'activity', 'note']
+        && isValidTimeOrEmpty(data.startTime)
+        && data.location is string && data.location.size() <= 200
+        && data.notes is string && data.notes.size() <= 1500
+        && data.estimatedCost is number && data.estimatedCost >= 0 && data.estimatedCost <= 1000000
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPackingItem(data) {
+      return data.keys().hasAll([
+          'tripId', 'name', 'category', 'quantity', 'packed', 'packedByUid',
+          'packedByName', 'assignedToUid', 'assignedToName', 'createdBy',
+          'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tripId', 'name', 'category', 'quantity', 'packed', 'packedByUid',
+          'packedByName', 'assignedToUid', 'assignedToName', 'createdBy',
+          'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.tripId is string && data.tripId.size() >= 1 && data.tripId.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.category in ['essentials', 'clothing', 'gear', 'toiletries', 'food', 'shared', 'other']
+        && data.quantity is int && data.quantity >= 1 && data.quantity <= 999
+        && data.packed is bool
+        && data.packedByUid is string && data.packedByUid.size() <= 128
+        && data.packedByName is string && data.packedByName.size() <= 100
+        && (
+          (data.packed == false && data.packedByUid == '' && data.packedByName == '')
+          || (data.packed == true && data.packedByUid.size() >= 1 && data.packedByName.size() >= 1)
+        )
+        && data.assignedToUid is string && data.assignedToUid.size() <= 128
+        && data.assignedToName is string && data.assignedToName.size() <= 100
+        && (
+          (data.assignedToUid == '' && data.assignedToName == '')
+          || (data.assignedToUid.size() >= 1 && data.assignedToName.size() >= 1)
+        )
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExpense(data) {
+      return data.keys().hasAll([
+          'tripId', 'title', 'category', 'amountCents', 'paidByUid', 'paidByName',
+          'splitType', 'splitBetweenUids', 'splits', 'expenseDate', 'notes',
+          'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tripId', 'title', 'category', 'amountCents', 'paidByUid', 'paidByName',
+          'splitType', 'splitBetweenUids', 'splits', 'expenseDate', 'notes',
+          'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.tripId is string && data.tripId.size() >= 1 && data.tripId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.category in ['lodging', 'food', 'transit', 'activities', 'groceries', 'settlement', 'other']
+        && data.amountCents is int && data.amountCents >= 1 && data.amountCents <= 100000000
+        && data.paidByUid is string && data.paidByUid.size() >= 1 && data.paidByUid.size() <= 128
+        && data.paidByName is string && data.paidByName.size() >= 1 && data.paidByName.size() <= 100
+        && data.splitType in ['equal', 'exact', 'settlement']
+        && data.splitBetweenUids is list
+        && data.splitBetweenUids.size() >= 1
+        && data.splitBetweenUids.size() <= 50
+        && data.splitBetweenUids.toSet().size() == data.splitBetweenUids.size()
+        && data.splits is map
+        && data.splits.size() == data.splitBetweenUids.size()
+        && data.splits.keys().toSet() == data.splitBetweenUids.toSet()
+        && isValidDateString(data.expenseDate)
+        && data.notes is string && data.notes.size() <= 500
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /tripInvites/{inviteId} {
+      allow get, list: if isAuthenticated() && (
+        resource.data.ownerId == request.auth.uid
+        || (hasVerifiedEmail() && resource.data.email == callerEmail())
+      );
+
+      allow create: if isAuthenticated()
+        && isValidTripInvite(request.resource.data)
+        && isTripOwner(request.resource.data.tripId)
+        && request.resource.data.ownerId == request.auth.uid
+        && inviteId == request.resource.data.tripId + '_' + request.resource.data.email
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isAuthenticated() && (
+        resource.data.ownerId == request.auth.uid
+        || (hasVerifiedEmail() && resource.data.email == callerEmail())
+      );
+    }
+
+    match /trips/{tripId} {
+      allow get, list: if isAuthenticated() && (
+        resource.data.ownerId == request.auth.uid
+        || request.auth.uid in resource.data.memberIds
+      );
+
+      allow create: if isAuthenticated()
+        && isValidTrip(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.memberIds == [request.auth.uid]
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isAuthenticated()
+        && isValidTrip(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && request.resource.data.updatedAt == request.time
+        && (
+          // (a) Trip owner updates metadata or removes non-owner members (cannot inject unjoined UIDs)
+          (
+            resource.data.ownerId == request.auth.uid
+            && request.resource.data.memberIds.toSet().difference(resource.data.memberIds.toSet()).size() == 0
+          )
+          // (b) Invited verified user holding a matching /tripInvites/{tripId}_{email} doc adds only own UID and atomically deletes invite
+          || (
+            hasVerifiedEmail()
+            && exists(invitePath(tripId, callerEmail()))
+            && !existsAfter(invitePath(tripId, callerEmail()))
+            && !(request.auth.uid in resource.data.memberIds)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+            && request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1
+            && request.resource.data.memberIds.toSet() == resource.data.memberIds.toSet().union([request.auth.uid].toSet())
+          )
+          // (c) Non-owner member leaves trip: removes only own UID
+          || (
+            request.auth.uid != resource.data.ownerId
+            && request.auth.uid in resource.data.memberIds
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+            && request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1
+            && request.resource.data.memberIds.toSet() == resource.data.memberIds.toSet().difference([request.auth.uid].toSet())
+          )
+        );
+
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+
+      match /members/{memberUid} {
+        allow get, list: if isTripMember(tripId);
+
+        allow create: if isTripMember(tripId)
+          && memberUid == request.auth.uid
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.tripId == tripId
+          && request.resource.data.joinedAt == request.time
+          && isValidTripMember(request.resource.data)
+          && (
+            (isTripOwner(tripId) && request.resource.data.role == 'owner')
+            || (!isTripOwner(tripId) && request.resource.data.role == 'member')
+          );
+
+        allow update: if isTripMember(tripId)
+          && memberUid == request.auth.uid
+          && isValidTripMember(request.resource.data)
+          && areImmutableFieldsUnchanged(['uid', 'tripId', 'role', 'joinedAt']);
+
+        allow delete: if isTripMember(tripId)
+          && (isTripOwner(tripId) || memberUid == request.auth.uid);
+      }
+
+      match /itinerary/{stopId} {
+        allow get, list: if isTripMember(tripId);
+
+        allow create: if isTripMember(tripId)
+          && request.resource.data.tripId == tripId
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && isValidItineraryStop(request.resource.data);
+
+        allow update: if isTripMember(tripId)
+          && isValidItineraryStop(request.resource.data)
+          && areImmutableFieldsUnchanged(['tripId', 'createdBy', 'createdByName', 'createdAt'])
+          && request.resource.data.updatedAt == request.time;
+
+        allow delete: if isTripMember(tripId)
+          && (resource.data.createdBy == request.auth.uid || isTripOwner(tripId));
+      }
+
+      match /packingItems/{itemId} {
+        allow get, list: if isTripMember(tripId);
+
+        allow create: if isTripMember(tripId)
+          && request.resource.data.tripId == tripId
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.packed == false
+          && request.resource.data.packedByUid == ''
+          && request.resource.data.packedByName == ''
+          && (
+            request.resource.data.assignedToUid == ''
+            || request.resource.data.assignedToUid in get(tripPath(tripId)).data.memberIds
+          )
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && isValidPackingItem(request.resource.data);
+
+        allow update: if isTripMember(tripId)
+          && isValidPackingItem(request.resource.data)
+          && areImmutableFieldsUnchanged(['tripId', 'createdBy', 'createdByName', 'createdAt'])
+          && request.resource.data.updatedAt == request.time
+          && (
+            request.resource.data.assignedToUid == resource.data.assignedToUid
+            || request.resource.data.assignedToUid == ''
+            || request.resource.data.assignedToUid in get(tripPath(tripId)).data.memberIds
+          )
+          && (
+            (request.resource.data.packed == false && request.resource.data.packedByUid == '' && request.resource.data.packedByName == '')
+            || (request.resource.data.packed == true && (
+              request.resource.data.packedByUid == request.auth.uid
+              || (resource.data.packed == true && areImmutableFieldsUnchanged(['packed', 'packedByUid', 'packedByName']))
+            ))
+          );
+
+        allow delete: if isTripMember(tripId)
+          && (resource.data.createdBy == request.auth.uid || isTripOwner(tripId));
+      }
+
+      match /expenses/{expenseId} {
+        allow get, list: if isTripMember(tripId);
+
+        allow create: if isTripMember(tripId)
+          && request.resource.data.tripId == tripId
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && isValidExpense(request.resource.data)
+          && request.resource.data.paidByUid in get(tripPath(tripId)).data.memberIds
+          && request.resource.data.splitBetweenUids.toSet().difference(get(tripPath(tripId)).data.memberIds.toSet()).size() == 0;
+
+        allow update: if isTripMember(tripId)
+          && (resource.data.createdBy == request.auth.uid || isTripOwner(tripId))
+          && isValidExpense(request.resource.data)
+          && areImmutableFieldsUnchanged(['tripId', 'createdBy', 'createdByName', 'createdAt'])
+          && request.resource.data.updatedAt == request.time
+          && (
+            request.resource.data.paidByUid == resource.data.paidByUid
+            || request.resource.data.paidByUid in get(tripPath(tripId)).data.memberIds
+          )
+          && request.resource.data.splitBetweenUids.toSet().difference(
+            get(tripPath(tripId)).data.memberIds.toSet().union(resource.data.splitBetweenUids.toSet())
+          ).size() == 0;
+
+        allow delete: if isTripMember(tripId)
+          && (resource.data.createdBy == request.auth.uid || isTripOwner(tripId));
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,179 @@
+{
+  "entities": {
+    "Trip": {
+      "title": "Trip",
+      "description": "A collaborative group trip scoped strictly to its owner and joined members (no email PII stored on this document).",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Trip display title", "maxLength": 100 },
+        "destination": { "type": "string", "description": "Primary destination name", "maxLength": 120 },
+        "startDate": { "type": "string", "description": "Start date YYYY-MM-DD", "maxLength": 10, "pattern": "^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$" },
+        "endDate": { "type": "string", "description": "End date YYYY-MM-DD", "maxLength": 10, "pattern": "^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$" },
+        "currency": { "type": "string", "description": "ISO currency code", "maxLength": 3, "pattern": "^(USD|EUR|GBP|JPY|CAD|AUD|CHF)$" },
+        "description": { "type": "string", "description": "Optional trip summary or notes", "maxLength": 1000 },
+        "theme": { "type": "string", "description": "Visual card theme key", "maxLength": 20, "pattern": "^(coastal|alpine|terracotta|botanical|twilight|sandstone)$" },
+        "ownerId": { "type": "string", "description": "Creator Firebase Auth UID", "maxLength": 128 },
+        "ownerName": { "type": "string", "description": "Creator display name", "maxLength": 100 },
+        "memberIds": { "type": "array", "description": "Unique UIDs of joined trip members (max 50)" },
+        "createdAt": { "type": "timestamp", "description": "Server creation timestamp" },
+        "updatedAt": { "type": "timestamp", "description": "Server last-updated timestamp" }
+      },
+      "required": [
+        "title",
+        "destination",
+        "startDate",
+        "endDate",
+        "currency",
+        "description",
+        "theme",
+        "ownerId",
+        "ownerName",
+        "memberIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TripInvite": {
+      "title": "TripInvite",
+      "description": "Private per-email invitation document readable only by the trip owner and the matching verified Google Account email.",
+      "type": "object",
+      "properties": {
+        "tripId": { "type": "string", "description": "Target trip ID", "maxLength": 128 },
+        "email": { "type": "string", "description": "Lowercased invited Google Account email", "maxLength": 254 },
+        "tripTitle": { "type": "string", "description": "Trip title snapshot", "maxLength": 100 },
+        "tripDestination": { "type": "string", "description": "Trip destination snapshot", "maxLength": 120 },
+        "tripStartDate": { "type": "string", "description": "Start date YYYY-MM-DD", "maxLength": 10 },
+        "tripEndDate": { "type": "string", "description": "End date YYYY-MM-DD", "maxLength": 10 },
+        "ownerId": { "type": "string", "description": "Trip owner UID", "maxLength": 128 },
+        "ownerName": { "type": "string", "description": "Trip owner display name", "maxLength": 100 },
+        "createdAt": { "type": "timestamp", "description": "Server creation timestamp" }
+      },
+      "required": [
+        "tripId",
+        "email",
+        "tripTitle",
+        "tripDestination",
+        "tripStartDate",
+        "tripEndDate",
+        "ownerId",
+        "ownerName",
+        "createdAt"
+      ]
+    },
+    "TripMember": {
+      "title": "TripMember",
+      "description": "PII-free profile of a joined trip member for attribution and expense splitting.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Member Firebase Auth UID", "maxLength": 128 },
+        "tripId": { "type": "string", "description": "Parent trip document ID", "maxLength": 128 },
+        "displayName": { "type": "string", "description": "Public display name within the trip", "maxLength": 100 },
+        "photoURL": { "type": "string", "description": "Optional HTTPS avatar URL or empty string", "maxLength": 1024 },
+        "role": { "type": "string", "description": "Trip role", "maxLength": 10, "pattern": "^(owner|member)$" },
+        "joinedAt": { "type": "timestamp", "description": "Server join timestamp" }
+      },
+      "required": ["uid", "tripId", "displayName", "photoURL", "role", "joinedAt"]
+    },
+    "ItineraryStop": {
+      "title": "ItineraryStop",
+      "description": "A scheduled stop or activity on a specific day of a trip itinerary.",
+      "type": "object",
+      "properties": {
+        "tripId": { "type": "string", "description": "Parent trip ID", "maxLength": 128 },
+        "dayNumber": { "type": "number", "description": "1-based trip day number (1..90)" },
+        "title": { "type": "string", "description": "Stop title", "maxLength": 140 },
+        "category": { "type": "string", "description": "Stop category", "maxLength": 20, "pattern": "^(sightseeing|food|lodging|transit|activity|note)$" },
+        "startTime": { "type": "string", "description": "Optional HH:MM time or empty string", "maxLength": 5 },
+        "location": { "type": "string", "description": "Optional place or neighborhood", "maxLength": 200 },
+        "notes": { "type": "string", "description": "Optional details or booking links", "maxLength": 1500 },
+        "estimatedCost": { "type": "number", "description": "Estimated cost in major currency units (>= 0)" },
+        "createdBy": { "type": "string", "description": "Author UID", "maxLength": 128 },
+        "createdByName": { "type": "string", "description": "Author display name", "maxLength": 100 },
+        "createdAt": { "type": "timestamp", "description": "Server creation timestamp" },
+        "updatedAt": { "type": "timestamp", "description": "Server update timestamp" }
+      },
+      "required": [
+        "tripId", "dayNumber", "title", "category", "startTime", "location",
+        "notes", "estimatedCost", "createdBy", "createdByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PackingItem": {
+      "title": "PackingItem",
+      "description": "A shared packing checklist item with check-off attribution and optional assignee.",
+      "type": "object",
+      "properties": {
+        "tripId": { "type": "string", "description": "Parent trip ID", "maxLength": 128 },
+        "name": { "type": "string", "description": "Item name", "maxLength": 120 },
+        "category": { "type": "string", "description": "Packing category", "maxLength": 20, "pattern": "^(essentials|clothing|gear|toiletries|food|shared|other)$" },
+        "quantity": { "type": "number", "description": "Quantity (1..999)" },
+        "packed": { "type": "boolean", "description": "Whether checked off" },
+        "packedByUid": { "type": "string", "description": "UID who packed item, or empty string", "maxLength": 128 },
+        "packedByName": { "type": "string", "description": "Display name who packed item, or empty string", "maxLength": 100 },
+        "assignedToUid": { "type": "string", "description": "Optional assigned member UID or empty string", "maxLength": 128 },
+        "assignedToName": { "type": "string", "description": "Optional assigned member name or empty string", "maxLength": 100 },
+        "createdBy": { "type": "string", "description": "Creator UID", "maxLength": 128 },
+        "createdByName": { "type": "string", "description": "Creator display name", "maxLength": 100 },
+        "createdAt": { "type": "timestamp", "description": "Server creation timestamp" },
+        "updatedAt": { "type": "timestamp", "description": "Server update timestamp" }
+      },
+      "required": [
+        "tripId", "name", "category", "quantity", "packed", "packedByUid",
+        "packedByName", "assignedToUid", "assignedToName", "createdBy",
+        "createdByName", "createdAt", "updatedAt"
+      ]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "A shared trip expense or settlement recorded in integer minor units (cents) with per-member splits.",
+      "type": "object",
+      "properties": {
+        "tripId": { "type": "string", "description": "Parent trip ID", "maxLength": 128 },
+        "title": { "type": "string", "description": "Expense title", "maxLength": 140 },
+        "category": { "type": "string", "description": "Expense category", "maxLength": 20, "pattern": "^(lodging|food|transit|activities|groceries|settlement|other)$" },
+        "amountCents": { "type": "number", "description": "Positive integer minor units (1..100000000)" },
+        "paidByUid": { "type": "string", "description": "Payer member UID", "maxLength": 128 },
+        "paidByName": { "type": "string", "description": "Payer display name", "maxLength": 100 },
+        "splitType": { "type": "string", "description": "Split method", "maxLength": 12, "pattern": "^(equal|exact|settlement)$" },
+        "splitBetweenUids": { "type": "array", "description": "Unique member UIDs splitting this expense (1..50)" },
+        "splits": { "type": "object", "description": "Map of member UID to owed cents" },
+        "expenseDate": { "type": "string", "description": "Expense date YYYY-MM-DD", "maxLength": 10, "pattern": "^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$" },
+        "notes": { "type": "string", "description": "Optional receipt or memo", "maxLength": 500 },
+        "createdBy": { "type": "string", "description": "Author UID", "maxLength": 128 },
+        "createdByName": { "type": "string", "description": "Author display name", "maxLength": 100 },
+        "createdAt": { "type": "timestamp", "description": "Server creation timestamp" },
+        "updatedAt": { "type": "timestamp", "description": "Server update timestamp" }
+      },
+      "required": [
+        "tripId", "title", "category", "amountCents", "paidByUid", "paidByName",
+        "splitType", "splitBetweenUids", "splits", "expenseDate", "notes",
+        "createdBy", "createdByName", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/trips/{tripId}": {
+      "schema": "Trip",
+      "description": "Group trips readable only by owner and joined members."
+    },
+    "/tripInvites/{inviteId}": {
+      "schema": "TripInvite",
+      "description": "Per-email private invitation records (ID: {tripId}_{lowercasedEmail})."
+    },
+    "/trips/{tripId}/members/{memberUid}": {
+      "schema": "TripMember",
+      "description": "PII-free member directory for a trip."
+    },
+    "/trips/{tripId}/itinerary/{stopId}": {
+      "schema": "ItineraryStop",
+      "description": "Day-by-day itinerary stops for a trip."
+    },
+    "/trips/{tripId}/packingItems/{itemId}": {
+      "schema": "PackingItem",
+      "description": "Shared packing checklist items for a trip."
+    },
+    "/trips/{tripId}/expenses/{expenseId}": {
+      "schema": "Expense",
+      "description": "Shared expenses and settlements for a trip."
+    }
+  }
+}
